@@ -1,28 +1,47 @@
 /* vi: set sw=4 ts=4: */
 /*
  * Copyright (C) 2003 by Glenn McGrath
+ * Modified 2026-12-12: optional per-file atomic installation.
  * SELinux support: by Yuichi Nakamura <ynakam@hitachisoft.jp>
  *
  * Licensed under GPLv2 or later, see file LICENSE in this source tree.
  */
+
+// install 애플릿 기본 설정 및 긴 옵션 지원 여부 정의
 //config:config INSTALL
 //config:	bool "install (12 kb)"
 //config:	default y
 //config:	help
 //config:	Copy files and set attributes.
-//config:
+
 //config:config FEATURE_INSTALL_LONG_OPTIONS
 //config:	bool "Enable long options"
 //config:	default y
 //config:	depends on INSTALL && LONG_OPTS
 
-//applet:IF_INSTALL(APPLET(install, BB_DIR_USR_BIN, BB_SUID_DROP))
+// make menuconfig에 --atomic 기능 활성화 메뉴 생성
+//config:config FEATURE_INSTALL_ATOMIC					
+//config:	bool "Enable --atomic file replacement" 
+//config:	default y
+//config:	depends on FEATURE_INSTALL_LONG_OPTIONS && !SELINUX
+// └ 이 조건이 만족될 때만 활성화
 
+// help로 동작 방식 설명
+//config:	help		
+//config:	1. 신뢰할 수 있는 디렉토리 필요. SELINUX 레이블 지정 기능 X.
+//config:	2. 대상 디렉토리에서 일반 파일을 준비.
+//config:	3. 요청된 모든 작업이 성공하면 각 파일을 원래 위치로 교체.
+
+// install 명령어를 등록하고 빌드 대상 포함시키기
+//applet:IF_INSTALL(APPLET(install, BB_DIR_USR_BIN, BB_SUID_DROP))
 //kbuild:lib-$(CONFIG_INSTALL) += install.o
 
+// help 출력 문자열 정의
 /* -v, -b, -c are ignored */
 //usage:#define install_trivial_usage
+//usage:	IF_FEATURE_INSTALL_ATOMIC("[--atomic] ")
 //usage:	"[-cdDsp] [-o USER] [-g GRP] [-m MODE] [-t DIR] [SOURCE]... DEST"
+// help 세부 내용
 //usage:#define install_full_usage "\n\n"
 //usage:       "Copy files and set attributes\n"
 //usage:     "\n	-c	Just copy (default)"
@@ -34,6 +53,12 @@
 //usage:     "\n	-g GRP	Set group ownership"
 //usage:     "\n	-m MODE	Set permissions"
 //usage:     "\n	-t DIR	Install to DIR"
+
+// 조건부 도움말
+//usage:	IF_FEATURE_INSTALL_ATOMIC(
+//usage:     "\n	--atomic	Replace each regular file only after success"
+//usage:	)
+//usage:
 //usage:	IF_SELINUX(
 //usage:     "\n	-Z	Set security context"
 //usage:	)
@@ -41,7 +66,9 @@
 #include "libbb.h"
 #include "libcoreutils/coreutils.h"
 
+// 긴 옵션 파싱을 위한 매핑 테이블 정의
 #if ENABLE_FEATURE_INSTALL_LONG_OPTIONS
+// ┌> ALIGN1 : busybox 전용 매크로. 정렬 공백 없애서 빽빽하게 배치시킴.
 static const char install_longopts[] ALIGN1 =
 	IF_FEATURE_VERBOSE(
 	"verbose\0"             No_argument       "v"
@@ -53,14 +80,24 @@ static const char install_longopts[] ALIGN1 =
 	"mode\0"                Required_argument "m"
 	"owner\0"               Required_argument "o"
 	"target-directory\0"	Required_argument "t"
+// └> 긴 옵션 이름 + 인자 + 매핑 문자 => 하나의 문자열
+// ex. --verbose => v
+
+	IF_FEATURE_INSTALL_ATOMIC(
+	"atomic\0"              No_argument       "\xfe"
+	)
+// └> xfe : 비 아스키 코드 => 오입력 방지
+
 /* autofs build insists of using -b --suffix=.orig */
 /* TODO? (short option for --suffix is -S) */
 # if ENABLE_SELINUX
 	"context\0"             Required_argument "Z"
 	"preserve_context\0"    No_argument       "\xff"
 	"preserve-context\0"    No_argument       "\xff"
+// └> xff 매핑
 # endif
 	;
+// getopt 호출 추상화
 # define GETOPT32 getopt32long
 # define LONGOPTS install_longopts,
 #else
@@ -68,7 +105,7 @@ static const char install_longopts[] ALIGN1 =
 # define LONGOPTS
 #endif
 
-
+// 기본 보안 컨텍스트 조회
 #if ENABLE_SELINUX
 static void setdefaultfilecon(const char *path)
 {
@@ -102,6 +139,192 @@ static void setdefaultfilecon(const char *path)
 
 #endif
 
+// 각 명령행 옵션의 개별 비트 정의 > 기존 install_main에서 분리, 전역 변수화
+enum {
+	OPT_c             = 1 << 0,
+	OPT_v             = 1 << 1,
+	OPT_b             = 1 << 2,
+	OPT_MKDIR_LEADING = 1 << 3,
+	OPT_DIRECTORY     = 1 << 4,
+	OPT_PRESERVE_TIME = 1 << 5,
+	OPT_STRIP         = 1 << 6,
+	OPT_GROUP         = 1 << 7,
+	OPT_MODE          = 1 << 8,
+	OPT_OWNER         = 1 << 9,
+	OPT_TARGET        = 1 << 10,
+
+// --atomic 옵션
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+	OPT_ATOMIC        = 1 << 11, /* first long-only option */
+
+#elif ENABLE_SELINUX
+	OPT_SET_SECURITY_CONTEXT = 1 << 11,
+	OPT_PRESERVE_SECURITY_CONTEXT = 1 << 12,
+#endif
+};
+
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+/*
+ * 상위 디렉토리와 strip 실행 파일은 trusted여야 함.
+ * 동시에 실행되는 프로세스 간의 순서는 직렬이 아님.
+ */
+
+// lstat 검사 후 대상 파일이 없으면 새로 생성 -> 0 반환
+// 파일을 덮어써도 되는지 검사
+static int check_target(const char *dest, const struct stat *src)
+{
+	struct stat st;
+
+	if (lstat(dest, &st) < 0) {
+		if (errno == ENOENT) // 새로 파일을 설치하는 경우 = 위험 X
+			return 0;
+		bb_perror_msg("can't stat '%s'", dest);
+		return -1;
+	}
+	
+	// 두 경로가 물리적으로 완전히 같은지 판단(장치 번호st_dev, inode번호st_ino)
+	if (src->st_dev == st.st_dev && src->st_ino == st.st_ino) {
+		bb_error_msg("'%s' is the input file", dest);
+		return -1;
+	}
+
+	// 일반 파일 및 단일 링크 검사
+	// !S_ISREG : 대상이 일반 파일이 아닌 경우를 차단
+	if (!S_ISREG(st.st_mode) || st.st_nlink != 1) {
+		bb_error_msg("'%s' must be a single-link regular file", dest);
+		return -1;
+	}
+	return 0;
+}
+
+/* 준비된 파일을 최종 게시한 경우에만 0 반환 */
+static int atomic_install(const char *src, const char *dest, int opts,
+		mode_t mode, uid_t uid, gid_t gid)
+{
+	struct stat st;
+	char *dir, *tmp = NULL;
+	const char *step = "inspect input";
+	int in = -1, out = -1;
+	int created = 0;
+	int rc = -1;
+
+	/* 심볼릭 링크 차단 및 FIFO로 인한 무한 대기 방지 */
+	if (lstat(src, &st) < 0)
+		goto error;
+	if (!S_ISREG(st.st_mode))
+		goto bad_source;
+	in = open(src, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (in < 0 || fstat(in, &st) < 0)
+		goto error;
+	if (!S_ISREG(st.st_mode)) {
+ bad_source:
+		bb_error_msg("'%s' must be a regular file", src);
+		goto done;
+	}
+	if (check_target(dest, &st) < 0)
+		goto done;
+
+	// 임시 파일 생성 및 복사
+	// 고정 길이 이름 사용, 새로운 파일명이 임시 파일 템플릿과 겹치지 않도록.
+	dir = xstrdup(dest);
+	tmp = concat_path_file(dirname(dir),
+		is_prefixed_with(bb_basename(dest), ".bb-install-")
+		? ".bb-tmp-XXXXXX" : ".bb-install-XXXXXX");
+	free(dir);
+	
+	// 에러 발생 시 어느 단계인지 확인
+	step = "create temporary file";
+	out = mkstemp(tmp);
+	if (out < 0)
+		goto error;
+	
+	// 임시 파일 생성
+	created = 1;
+
+	// 원본 데이터 복사
+	if (bb_copyfd_eof(in, out) < 0)
+		goto done; /* libbb reported the I/O error */
+	step = "close input";
+	if (close(in) < 0) {
+		in = -1;
+		goto error;
+	}
+	in = -1;
+
+	// 임시 파일이 정식 경로로 교체되기 전에 실행 파일 처리
+	if (opts & OPT_STRIP) {
+		char *args[] = { (char *)"strip", (char *)"-p", (char *)"--", tmp, NULL };
+		struct stat stripped;
+
+		// strip으로 기존 파일의 inode 교체. 
+		step = "prepare strip";
+		if (fchmod(out, 0600) < 0)
+			goto error;
+		if (close(out) < 0) {
+			out = -1;
+			goto error;
+		}
+		out = -1;
+		if (spawn_and_wait(args) != 0) {
+			bb_error_msg("strip failed for '%s'", src);
+			goto done;
+		}
+		step = "reopen stripped file";
+		out = open(tmp, O_RDWR | O_NOFOLLOW | O_NONBLOCK);
+		if (out < 0 || fstat(out, &stripped) < 0)
+			goto error;
+		if (!S_ISREG(stripped.st_mode) || stripped.st_nlink != 1) {
+			bb_error_msg("unexpected strip output for '%s'", src);
+			goto done;
+		}
+	}
+	if (opts & OPT_PRESERVE_TIME) {
+		struct timespec ts[2] = { st.st_atim, st.st_mtim };
+
+		step = "preserve timestamps";
+		if (futimens(out, ts) < 0)
+			goto error;
+	}
+	// chown으로 set-id 비트 초기화 -> 최종 권한 모드 나중에 적용
+	step = "set ownership";
+	if ((opts & (OPT_OWNER | OPT_GROUP)) && fchown(out, uid, gid) < 0)
+		goto error;
+	step = "set permissions";
+	if (fchmod(out, mode) < 0)
+		goto error;
+	step = "sync temporary file";
+	if (fsync(out) < 0)
+		goto error;
+	step = "close temporary file";
+	if (close(out) < 0) {
+		out = -1;
+		goto error;
+	}
+	out = -1;
+	// 확정 지점, dest를 unlink/일반 복사로 대체 X
+	step = "rename temporary file";
+	if (rename(tmp, dest) < 0)
+		goto error;
+	created = 0;
+	rc = 0;
+	if (ENABLE_FEATURE_VERBOSE && (opts & OPT_v))
+		printf("'%s' -> '%s'\n", src, dest);
+	goto done;
+
+ error:
+	bb_perror_msg("can't %s for '%s' -> '%s'", step, src, dest);
+ done:
+	if (in >= 0)
+		close(in);
+	if (out >= 0)
+		close(out);
+	if (created && unlink(tmp) < 0)
+		bb_perror_msg("can't remove '%s'", tmp);
+	free(tmp);
+	return rc;
+}
+#endif
+
 int install_main(int argc, char **argv) MAIN_EXTERNALLY_VISIBLE;
 int install_main(int argc, char **argv)
 {
@@ -122,28 +345,12 @@ int install_main(int argc, char **argv)
 	security_context_t scontext;
 	bool use_default_selinux_context = 1;
 #endif
-	enum {
-		OPT_c             = 1 << 0,
-		OPT_v             = 1 << 1,
-		OPT_b             = 1 << 2,
-		OPT_MKDIR_LEADING = 1 << 3,
-		OPT_DIRECTORY     = 1 << 4,
-		OPT_PRESERVE_TIME = 1 << 5,
-		OPT_STRIP         = 1 << 6,
-		OPT_GROUP         = 1 << 7,
-		OPT_MODE          = 1 << 8,
-		OPT_OWNER         = 1 << 9,
-		OPT_TARGET        = 1 << 10,
-#if ENABLE_SELINUX
-		OPT_SET_SECURITY_CONTEXT = 1 << 11,
-		OPT_PRESERVE_SECURITY_CONTEXT = 1 << 12,
-#endif
-	};
 
-	/* -c exists for backwards compatibility, it's needed */
-	/* -b is ignored ("make a backup of each existing destination file") */
+	/* -c : 하위 호환성을 위해서 */
+	/* -b : 무시, 기존 대상 파일의 백업 생성 */
 	opts = GETOPT32(argv, "^"
 		"cvb" "Ddpsg:m:o:t:" IF_SELINUX("Z:")
+		IF_FEATURE_INSTALL_ATOMIC("\xfe")
 		"\0"
 		"t--d:d--t:s--d:d--s"
 		IF_FEATURE_INSTALL_LONG_OPTIONS(IF_SELINUX(":Z--\xff:\xff--Z")),
@@ -153,6 +360,13 @@ int install_main(int argc, char **argv)
 	);
 	argc -= optind;
 	argv += optind;
+
+	if (argc == 0)
+		bb_show_usage();
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+	if ((opts & OPT_ATOMIC) && (opts & OPT_DIRECTORY))
+		bb_show_usage();
+#endif
 
 #if ENABLE_SELINUX
 	if (opts & (OPT_PRESERVE_SECURITY_CONTEXT|OPT_SET_SECURITY_CONTEXT)) {
@@ -173,14 +387,19 @@ int install_main(int argc, char **argv)
 		copy_flags |= FILEUTILS_VERBOSE;
 	}
 
-	/* preserve access and modification time, this is GNU behaviour,
-	 * BSD only preserves modification time */
+	// atime과 mtime 보존
+	// BSD는 mtime만 보존
 	if (opts & OPT_PRESERVE_TIME) {
 		copy_flags |= FILEUTILS_PRESERVE_STATUS;
 	}
 	mode = 0755; /* GNU coreutils 6.10 compat */
-	if (opts & OPT_MODE)
+	if (opts & OPT_MODE) {
 		mode = bb_parse_mode(mode_str, mode);
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+		if ((opts & OPT_ATOMIC) && mode == (mode_t)-1)
+			bb_error_msg_and_die("invalid mode '%s'", mode_str);
+#endif
+	}
 	uid = (opts & OPT_OWNER) ? get_ug_id(uid_str, xuname2uid) : getuid();
 	gid = (opts & OPT_GROUP) ? get_ug_id(gid_str, xgroup2gid) : getgid();
 
@@ -191,8 +410,15 @@ int install_main(int argc, char **argv)
 		argc--;
 		last = argv[argc];
 		argv[argc] = NULL;
-		/* coreutils install resolves link in this case, don't use lstat */
-		isdir = stat(last, &statbuf) < 0 ? 0 : S_ISDIR(statbuf.st_mode);
+		/* Only ordinary install follows a link to a directory here. */
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+		if (opts & OPT_ATOMIC) {
+			isdir = lstat(last, &statbuf) == 0 && S_ISDIR(statbuf.st_mode);
+			if (argc > 1 && !isdir)
+				bb_error_msg_and_die("'%s' is not a directory", last);
+		} else
+#endif
+			isdir = stat(last, &statbuf) < 0 ? 0 : S_ISDIR(statbuf.st_mode);
 	}
 
 	if (argc < 1)
@@ -218,14 +444,28 @@ int install_main(int argc, char **argv)
 				 * -D -t DIR1/DIR2/F3 FILE: create DIR1/DIR2/F3, copy FILE there
 				 * -D FILE DIR1/DIR2/F3: create DIR1/DIR2, copy FILE there as F3
 				 */
-				bb_make_directory((opts & OPT_TARGET) ? ddir : dirname(ddir), 0755, mkdir_flags);
-				/* errors are not checked. copy_file
-				 * will fail if dir is not created.
-				 */
+				if (bb_make_directory((opts & OPT_TARGET) ? ddir : dirname(ddir),
+						0755, mkdir_flags) != 0) {
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+					if (opts & OPT_ATOMIC) {
+						free(ddir);
+						ret = EXIT_FAILURE;
+						continue;
+					}
+#endif
+					/* Ordinary install lets copy_file report the error. */
+				}
 				free(ddir);
 			}
 			if (isdir)
 				dest = concat_path_file(last, bb_basename(arg));
+#if ENABLE_FEATURE_INSTALL_ATOMIC
+			if (opts & OPT_ATOMIC) {
+				if (atomic_install(arg, dest, opts, mode, uid, gid) != 0)
+					ret = EXIT_FAILURE;
+				goto next;
+			}
+#endif
 			if (copy_file(arg, dest, copy_flags) != 0) {
 				/* copy is not made */
 				ret = EXIT_FAILURE;
@@ -270,3 +510,4 @@ int install_main(int argc, char **argv)
 
 	return ret;
 }
+
